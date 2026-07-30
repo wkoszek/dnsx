@@ -4,13 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
-// post sends an authenticated Porkbun API call and decodes the response into v.
+// postAttempts is how many times a throttled call is retried. Porkbun answers
+// bursts with an HTML error page rather than JSON, which shows up as scattered
+// failures in a bulk run rather than an obvious rate-limit signal.
+const postAttempts = 4
+
+// ErrThrottled marks a response that was not JSON at all -- in practice a
+// Porkbun rate-limit or WAF page. Callers can distinguish it from a genuine
+// API-level rejection.
+var ErrThrottled = errors.New("porkbun returned a non-JSON response (rate limited or blocked)")
+
+// post sends an authenticated Porkbun API call and decodes the response into v,
+// retrying with backoff when the API throttles us.
 func (r *PorkbunRegistrar) post(ctx context.Context, path string, extra map[string]interface{}, v interface{}) error {
 	payload := map[string]interface{}{
 		"apikey":       r.apiKey,
@@ -25,28 +38,50 @@ func (r *PorkbunRegistrar) post(ctx context.Context, path string, extra map[stri
 		return fmt.Errorf("marshal payload: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		"https://api.porkbun.com/api/json/v3/"+strings.TrimPrefix(path, "/"),
-		bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	url := "https://api.porkbun.com/api/json/v3/" + strings.TrimPrefix(path, "/")
 
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("do request: %w", err)
-	}
-	defer resp.Body.Close()
+	var lastErr error
+	for attempt := 1; attempt <= postAttempts; attempt++ {
+		if attempt > 1 {
+			// Linear backoff: Porkbun's limiter is per-second, so waiting a
+			// couple of seconds clears it without a long exponential tail.
+			delay := time.Duration(attempt) * 2 * time.Second
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+		if err != nil {
+			return fmt.Errorf("create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := r.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("do request: %w", err)
+			continue
+		}
+		respBody, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("read response: %w", readErr)
+			continue
+		}
+
+		if err := json.Unmarshal(respBody, v); err != nil {
+			snippet := strings.TrimSpace(string(respBody))
+			if len(snippet) > 120 {
+				snippet = snippet[:120] + "..."
+			}
+			lastErr = fmt.Errorf("%w (HTTP %d): %s", ErrThrottled, resp.StatusCode, snippet)
+			continue
+		}
+		return nil
 	}
-	if err := json.Unmarshal(respBody, v); err != nil {
-		return fmt.Errorf("unmarshal response (%s): %w", strings.TrimSpace(string(respBody)), err)
-	}
-	return nil
+	return fmt.Errorf("after %d attempts: %w", postAttempts, lastErr)
 }
 
 // GetDSRecords lists the DS records currently published at the parent zone.
