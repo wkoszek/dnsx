@@ -316,7 +316,7 @@ func runMv() error {
 func runSet() error {
 	if len(os.Args) < 3 {
 		printUsage()
-		return fmt.Errorf("set command requires a subcommand (ns)")
+		return fmt.Errorf("set command requires a subcommand (ns, ds)")
 	}
 
 	subcommand := os.Args[2]
@@ -324,9 +324,166 @@ func runSet() error {
 	switch subcommand {
 	case "ns":
 		return runSetNS()
+	case "ds":
+		return runSetDS()
 	default:
-		return fmt.Errorf("unknown set subcommand: %s (available: ns)", subcommand)
+		return fmt.Errorf("unknown set subcommand: %s (available: ns, ds)", subcommand)
 	}
+}
+
+// runSetDS publishes a DS record at the registrar, completing the DNSSEC chain
+// of trust for a zone that is already signed at its DNS provider. Signing the
+// zone alone does nothing: without the DS at the parent, resolvers have no way
+// to know the zone is signed.
+//
+// A wrong DS is not a soft failure -- it makes the domain unresolvable for
+// every validating resolver -- so this deliberately shows the current state,
+// validates the material, and supports --dry-run before it writes anything.
+// splitArgs separates flag arguments from positional ones so flags may appear
+// anywhere on the command line. valueFlags names the flags that consume a
+// following argument when written in `--flag value` form (as opposed to
+// `--flag=value`, which is self-contained).
+func splitArgs(argv []string, valueFlags map[string]bool) (flags, positional []string) {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		flags = append(flags, a)
+
+		name := strings.TrimLeft(a, "-")
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			continue // --flag=value carries its own value
+		}
+		if valueFlags[name] && i+1 < len(argv) {
+			i++
+			flags = append(flags, argv[i])
+		}
+	}
+	return flags, positional
+}
+
+func runSetDS() error {
+	setCmd := flag.NewFlagSet("set ds", flag.ExitOnError)
+	registrarName := setCmd.String("registrar", "porkbun", "registrar to update (porkbun)")
+	dryRun := setCmd.Bool("dry-run", false, "validate and show what would be sent, without writing")
+	deleteKeyTag := setCmd.String("delete", "", "delete the DS record with this key tag instead of adding one")
+
+	if len(os.Args) < 4 {
+		printUsage()
+		return fmt.Errorf("set ds requires: <domain> <keytag> <algorithm> <digesttype> <digest>")
+	}
+
+	// Go's flag package stops at the first positional, so `set ds <domain>
+	// --dry-run` would silently treat --dry-run as DS material. Hoist flags
+	// ahead of positionals so they work in either position -- it matters most
+	// for --dry-run, where being ignored is the difference between inspecting
+	// and writing.
+	flags, positional := splitArgs(os.Args[3:], map[string]bool{"registrar": true, "delete": true})
+	setCmd.Parse(flags)
+	args := positional
+
+	if len(args) < 1 {
+		printUsage()
+		return fmt.Errorf("set ds requires a domain")
+	}
+	domain := args[0]
+
+	var reg registrar.Registrar
+	switch *registrarName {
+	case "porkbun":
+		reg = registrar.NewPorkbunRegistrar()
+	case "gandi", "godaddy":
+		return fmt.Errorf("%s does not support DS records via dnsx yet (only porkbun)", *registrarName)
+	default:
+		return fmt.Errorf("unknown registrar: %s (available: porkbun)", *registrarName)
+	}
+
+	if !reg.IsConfigured() {
+		return fmt.Errorf("%s not configured (set PORKBUN_API_KEY, PORKBUN_SECRET_KEY)", reg.Name())
+	}
+
+	dnssecReg, ok := reg.(registrar.DNSSECRegistrar)
+	if !ok {
+		return fmt.Errorf("%s does not implement DNSSEC operations", reg.Name())
+	}
+
+	ctx := context.Background()
+
+	// Always show what is already published -- both to catch a pre-existing
+	// DS that would conflict, and so a bare `set ds <domain> --dry-run` works
+	// as a read-only inspector.
+	current, err := dnssecReg.GetDSRecords(ctx, domain)
+	if err != nil {
+		return fmt.Errorf("read current DS records for %s: %w", domain, err)
+	}
+	if len(current) == 0 {
+		fmt.Printf("Current DS records at registrar for %s: none\n\n", domain)
+	} else {
+		fmt.Printf("Current DS records at registrar for %s:\n", domain)
+		for _, d := range current {
+			fmt.Printf("  - %s\n", d)
+		}
+		fmt.Println()
+	}
+
+	if *deleteKeyTag != "" {
+		if *dryRun {
+			fmt.Printf("[dry-run] would delete DS record with key tag %s from %s\n", *deleteKeyTag, domain)
+			return nil
+		}
+		if err := dnssecReg.DeleteDSRecord(ctx, domain, *deleteKeyTag); err != nil {
+			return err
+		}
+		fmt.Printf("✓ Deleted DS record with key tag %s from %s\n", *deleteKeyTag, domain)
+		return nil
+	}
+
+	if len(args) < 2 {
+		// No DS material given and not deleting: treat as an inspection.
+		fmt.Println("No DS record given — nothing to do.")
+		fmt.Println("To publish one:  dnsx set ds <domain> <keytag> <algorithm> <digesttype> <digest>")
+		return nil
+	}
+
+	// Accepts the four bare fields or a full presentation-format record, so
+	// the `ds` value from `tofu output dnssec_ds_records` pastes straight in.
+	ds, err := registrar.ParseDSRecord(strings.Join(args[1:], " "))
+	if err != nil {
+		return fmt.Errorf("invalid DS record: %w", err)
+	}
+
+	fmt.Printf("DS record to publish for %s:\n", domain)
+	fmt.Printf("  key tag:     %s\n", ds.KeyTag)
+	fmt.Printf("  algorithm:   %s\n", ds.Algorithm)
+	fmt.Printf("  digest type: %s\n", ds.DigestType)
+	fmt.Printf("  digest:      %s\n\n", ds.Digest)
+
+	if *dryRun {
+		fmt.Println("[dry-run] validated, nothing written.")
+		return nil
+	}
+
+	result, err := dnssecReg.AddDSRecord(ctx, domain, ds)
+	if err != nil {
+		return err
+	}
+
+	switch result.Status {
+	case "exists":
+		fmt.Printf("✓ Already published — no change made.\n")
+	case "created":
+		fmt.Printf("✓ DS record published at %s.\n\n", reg.Name())
+		fmt.Println("Next:")
+		fmt.Println("  1. Parent zone publication can take minutes to a few hours.")
+		fmt.Printf("  2. Verify the chain validates:  dig +dnssec DS %s @1.1.1.1\n", domain)
+		fmt.Printf("  3. Confirm no SERVFAIL:         dig %s @1.1.1.1\n", domain)
+	default:
+		fmt.Printf("✗ Failed: %s\n", result.Error)
+		return fmt.Errorf("failed to publish DS record for %s", domain)
+	}
+	return nil
 }
 
 func runSetNS() error {
@@ -560,6 +717,7 @@ func printUsage() {
 	fmt.Println("  dnsx ls <provider> [--include-cancelled]")
 	fmt.Println("  dnsx mv <provider>/<domain> <provider>/")
 	fmt.Println("  dnsx set ns [--registrar gandi] <domain> <ns1> <ns2> [ns3...]")
+	fmt.Println("  dnsx set ds [--registrar porkbun] [--dry-run] <domain> <keytag> <alg> <digesttype> <digest>")
 	fmt.Println("  dnsx gen terraform [--indir <path>] <outdir>")
 	fmt.Println()
 	fmt.Println("Commands:")
@@ -582,6 +740,10 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("Set Subcommands:")
 	fmt.Println("  ns            Update nameservers at registrar (gandi, porkbun)")
+	fmt.Println("  ds            Publish a DNSSEC DS record at registrar (porkbun)")
+	fmt.Println("                Signing a zone does nothing until its DS is at the parent.")
+	fmt.Println("                Accepts bare fields or a full record, so the `ds` value from")
+	fmt.Println("                `tofu output dnssec_ds_records` pastes in verbatim.")
 	fmt.Println()
 	fmt.Println("Gen Subcommands:")
 	fmt.Println("  terraform     Generate Terraform/OpenTofu HCL from YAML files")
@@ -591,7 +753,9 @@ func printUsage() {
 	fmt.Println("  --outdir <path>       Output directory for export (default: yaml)")
 	fmt.Println("  --indir <path>        Input directory for gen (default: yaml)")
 	fmt.Println("  --to <provider>       Target provider for import (default: cloudflare)")
-	fmt.Println("  --registrar <name>    Registrar for set ns (default: gandi)")
+	fmt.Println("  --registrar <name>    Registrar for set ns (default: gandi) / set ds (default: porkbun)")
+	fmt.Println("  --dry-run             Validate and show, without writing (set ds)")
+	fmt.Println("  --delete <keytag>     Delete the DS record with this key tag (set ds)")
 	fmt.Println("  --jump-start=false    Disable auto-scanning existing DNS records")
 	fmt.Println("  --include-cancelled   Include cancelled/expired domains in ls (GoDaddy only)")
 	fmt.Println()
@@ -602,6 +766,10 @@ func printUsage() {
 	fmt.Println("  dnsx mv porkbun/example.com cloudflare/")
 	fmt.Println("  dnsx import freebsd.io lnkr.xyz")
 	fmt.Println("  dnsx set ns --registrar porkbun freebsd.io adam.ns.cloudflare.com bella.ns.cloudflare.com")
+	fmt.Println("  dnsx set ds koszek.com --dry-run                     # inspect current DS records")
+	fmt.Println("  dnsx set ds koszek.com 2371 13 2 FDDC9DF6...         # publish from bare fields")
+	fmt.Println("  dnsx set ds koszek.com \"koszek.com. 3600 IN DS 2371 13 2 FDDC9DF6...\"")
+	fmt.Println("  dnsx set ds koszek.com --delete 2371                 # retract a DS record")
 	fmt.Println("  dnsx gen terraform outdir/")
 	fmt.Println("  dnsx gen import")
 }

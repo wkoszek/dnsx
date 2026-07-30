@@ -1,1 +1,4 @@
-dnsx
+# Anchored: an unanchored `dnsx` also matches the cmd/dnsx/ source directory,
+# which silently blocks adding new files there.
+/dnsx
+/dnsx-linux
